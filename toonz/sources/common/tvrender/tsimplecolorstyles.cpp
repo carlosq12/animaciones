@@ -1,4 +1,5 @@
 
+#include <cmath>
 #include <cstring>
 
 // TnzCore includes
@@ -67,27 +68,47 @@ namespace {
 
 //-----------------------------------------------------------------------------
 
-// se ras ha le dimensioni giuste (potenze di due) ritorna ras. Altrimenti
-// crea il piu' piccolo raster con le dimensioni giuste che contenga ras e
-// copia il contenuto (scalandolo)
-// se il raster di partenza e' vuoto, non e' ras32 o e' piu' piccolo di 2x2
-// ritorna un raster vuoto
-TRaster32P makeTexture(const TRaster32P &ras) {
+// Keep raster pattern source images at a useful resolution.  Texture sizes do
+// not need to be powers of two on the OpenGL 2.1 renderers supported by
+// OpenToonz.  The cap keeps a malformed or accidentally huge source image from
+// consuming excessive memory while preserving its aspect ratio.
+constexpr int kMaxRasterPatternTextureSize = 2048;
+
+// Returns ras unchanged when it fits.  Otherwise, resamples it uniformly to
+// fit maxTextureSize.  A caller that has a current GL context can pass
+// GL_MAX_TEXTURE_SIZE to make the source safe for that hardware.
+TRaster32P fitTextureToSize(const TRaster32P &ras, int maxTextureSize) {
   if (!ras || ras->getLx() < 2 || ras->getLy() < 2) return TRaster32P();
-  TRaster32P ras32 = ras;
-  if (!ras32) return TRaster32P();
-  TDimension d(2, 2);
-  while (d.lx < 256 && d.lx * 2 <= ras32->getLx()) d.lx *= 2;
-  while (d.ly < 256 && d.ly * 2 <= ras32->getLy()) d.ly *= 2;
-  if (d == ras32->getSize())
-    return ras32;
-  else {
-    TRaster32P texture(d);
-    TScale sc((double)d.lx / ras32->getLx(), (double)d.ly / ras32->getLy());
-    TRop::resample(texture, ras32, sc);
-    return texture;
-  }
+
+  const TDimension sourceSize = ras->getSize();
+  if (sourceSize.lx <= maxTextureSize && sourceSize.ly <= maxTextureSize)
+    return ras;
+
+  const double scale = std::min(maxTextureSize / (double)sourceSize.lx,
+                                maxTextureSize / (double)sourceSize.ly);
+  const TDimension textureSize(std::max(2, (int)(sourceSize.lx * scale)),
+                               std::max(2, (int)(sourceSize.ly * scale)));
+  TRaster32P texture(textureSize);
+  TScale textureScale((double)textureSize.lx / sourceSize.lx,
+                      (double)textureSize.ly / sourceSize.ly);
+  TRop::resample(texture, ras, textureScale);
+  return texture;
 }
+
+// A pattern stamp is drawn as a quad reaching thickness * (lx / ly, 1) from
+// its point on the stroke, and is then rotated, so it can extend well past the
+// stroke outline.  Render tiles and level icons are cut from the image bbox
+// while the viewer draws without clipping to it, so a bbox that ignores the
+// stamps loses them everywhere except on canvas.
+double getPatternStampMargin(const TStroke *stroke, double maxAspectRatio) {
+  const double thickness = const_cast<TStroke *>(stroke)->getMaxThickness();
+  return thickness * std::sqrt(maxAspectRatio * maxAspectRatio + 1.0);
+}
+
+TLevel::Iterator getPatternFrameIterator(const TLevelP &level,
+                                         const TStroke *stroke);
+void advancePatternFrameIterator(TLevel::Iterator &it, const TLevelP &level,
+                                 int step);
 
 //-----------------------------------------------------------------------------
 
@@ -1169,8 +1190,9 @@ void TRasterImagePatternStrokeStyle::loadLevel(const std::string &patternName) {
       // se il frame e' raster...
       TRaster32P ras = ri->getRaster();
       if (!ras) continue;
-      // aggiusta le dimensioni
-      ras = makeTexture(ras);
+      // Keep the source detail for raster Trail styles.  The actual hardware
+      // texture limit is checked while drawing, when a GL context is current.
+      ras = fitTextureToSize(ras, kMaxRasterPatternTextureSize);
       if (!ras) continue;
       m_level->setFrame(frameIt->first, new TRasterImage(ras));
     } else if (TVectorImageP vi = img) {
@@ -1208,32 +1230,47 @@ void TRasterImagePatternStrokeStyle::computeTransformations(
   transformations.clear();
   const double length = stroke->getLength();
 
+  // Collect the source sizes in the order drawStroke walks them so that every
+  // stamp is scaled and spaced by the frame it draws, not by the first frame
+  // of the level.
   std::vector<TDimensionD> images;
-  assert(m_level->begin() != m_level->end());
-  TLevel::Iterator lit;
-  for (lit = m_level->begin(); lit != m_level->end(); ++lit) {
+  images.reserve(frameCount);
+  TDimensionD firstValidSize(0, 0);
+  TLevel::Iterator lit = getPatternFrameIterator(m_level, stroke);
+  const int frameStep  = stroke->outlineOptions().m_patternFrameStep;
+  for (int i = 0; i < frameCount; ++i) {
+    TDimensionD size(0, 0);
     TRasterImageP ri = lit->second;
-    if (!ri) continue;
-    TDimension d = ri->getRaster()->getSize();
-    images.push_back(TDimensionD(d.lx, d.ly));
+    if (ri && ri->getRaster()) {
+      TDimension d = ri->getRaster()->getSize();
+      size         = TDimensionD(d.lx, d.ly);
+      if (firstValidSize.ly < 1) firstValidSize = size;
+    }
+    images.push_back(size);
+    advancePatternFrameIterator(lit, m_level, frameStep);
   }
-  assert(!images.empty());
-  if (images.empty()) return;
+  if (firstValidSize.ly < 1) return;
+
+  // A frame with no raster is not drawn, but it still holds its place in the
+  // cycle, so give it a size that keeps the remaining stamps evenly spaced.
+  for (int i = 0; i < frameCount; ++i)
+    if (images[i].ly < 1) images[i] = firstValidSize;
 
   double s  = 0;
   int index = 0;
-  int m     = images.size();
   while (s < length) {
     double t      = stroke->getParameterAtLength(s);
     TThickPoint p = stroke->getThickPoint(t);
     TPointD v     = stroke->getSpeed(t);
     double ang    = rad2degree(atan(v)) + m_rotation;
 
-    int ly    = std::max(1.0, images[index].ly);
-    double sc = p.thick / ly;
+    const TDimensionD &image = images[index];
+    double ly                = std::max(1.0, image.ly);
+    double sc                = p.thick / ly;
     transformations.push_back(TTranslation(p) * TRotation(ang) * TScale(sc));
-    double ds = std::max(2.0, sc * images[index].lx * 2 + m_space);
+    double ds = std::max(2.0, sc * image.lx * 2 + m_space);
     s += ds;
+    index = (index + 1) % frameCount;
   }
 }
 
@@ -1252,11 +1289,16 @@ void TRasterImagePatternStrokeStyle::drawStroke(
   // lo stroke viene disegnato ripetendo size volte le frameCount immagini
   // contenute in level, posizionando ognuna secondo transformations[i]
   UINT size = transformations.size();
+  if (size == 0) return;
 
   glEnable(GL_TEXTURE_2D);
   glEnable(GL_BLEND);
 
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+  GLint maxTextureSize = 0;
+  glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+  if (maxTextureSize < 2) maxTextureSize = kMaxRasterPatternTextureSize;
 
   GLuint texId;
   glGenTextures(1, &texId);
@@ -1274,16 +1316,34 @@ void TRasterImagePatternStrokeStyle::drawStroke(
 
   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 
-  // visto che cambiare texture costa tempo il ciclo esterno e' sulle textures
-  // piuttosto che sulle trasformazioni
-  TLevel::Iterator frameIt = m_level->begin();
-  for (int i = 0; i < (int)size && frameIt != m_level->end(); ++i, ++frameIt) {
-    TRasterImageP ri = frameIt->second;
-    TRasterP ras;
+  // Modulating with the render color function keeps the stamps in step with
+  // column filters, column opacity and onion skin fading, which every other
+  // stroke style already follows.  Modulation can only scale a texture, so a
+  // color function's additive term - the onion skin tint - is not applied.
+  TPixel32 stampColor = TPixel32::White;
+  if (rd.m_cf) stampColor = (*rd.m_cf)(stampColor);
+
+  // Since changing textures is expensive, keep the outer loop on source
+  // frames.  Starting from the stroke's saved offset and advancing by its
+  // saved step lets each stamp render the intended cycle frame.
+  TLevel::Iterator frameIt = getPatternFrameIterator(m_level, stroke);
+  const int frameStep      = stroke->outlineOptions().m_patternFrameStep;
+  for (int i = 0; i < (int)size && i < frameCount; ++i) {
+    TLevel::Iterator currentFrameIt = frameIt;
+    advancePatternFrameIterator(frameIt, m_level, frameStep);
+
+    TRasterImageP ri = currentFrameIt->second;
+    TRaster32P ras;
     if (ri) ras = ri->getRaster();
     if (!ras) continue;
+
+    // Some systems expose a smaller maximum texture size than the storage cap
+    // used when the style was loaded.  Downsample only for those systems and
+    // keep the original image geometry for the stroke transformation.
+    TRaster32P texture = fitTextureToSize(ras, maxTextureSize);
+    if (!texture) continue;
     TextureInfoForGL texInfo;
-    TRasterP texImage = prepareTexture(ras, texInfo);
+    TRasterP texImage = prepareTexture(texture, texInfo);
 
     glTexImage2D(GL_TEXTURE_2D,
                  0,                       // one level only
@@ -1294,6 +1354,7 @@ void TRasterImagePatternStrokeStyle::drawStroke(
                  texInfo.type,    // pixel format           // crappy names
                  texInfo.format,  // pixel data type        // oh, SO much
                  texImage->getRawData());
+    CHECK_GL_ERROR
 
     for (int j = i; j < (int)size; j += frameCount) {
       TAffine aff = rd.m_aff * transformations[j];
@@ -1303,7 +1364,8 @@ void TRasterImagePatternStrokeStyle::drawStroke(
       double rx = ras->getLx();
       double ry = ras->getLy();
 
-      glColor4d(1, 1, 1, 1);
+      glColor4d(stampColor.r / 255.0, stampColor.g / 255.0,
+                stampColor.b / 255.0, stampColor.m / 255.0);
 
       glBegin(QUAD_PRIMITIVE);
       glTexCoord2d(0, 0);
@@ -1390,7 +1452,22 @@ void TRasterImagePatternStrokeStyle::getObsoleteTagIds(
 TRectD TRasterImagePatternStrokeStyle::getStrokeBBox(
     const TStroke *stroke) const {
   TRectD rect = TColorStyle::getStrokeBBox(stroke);
-  return rect.enlarge(std::max(rect.getLx() * 0.25, rect.getLy() * 0.25));
+
+  double maxAspectRatio = 1.0;
+  for (TLevel::Iterator it = m_level->begin(); it != m_level->end(); ++it) {
+    TRasterImageP ri = it->second;
+    if (!ri) continue;
+    TRasterP ras = ri->getRaster();
+    if (!ras || ras->getLy() < 1) continue;
+    maxAspectRatio =
+        std::max(maxAspectRatio, ras->getLx() / (double)ras->getLy());
+  }
+
+  // The historical margin stays as a lower bound, so strokes whose stamps
+  // already fit keep the bounding box they have always had.
+  const double margin = std::max(std::max(rect.getLx(), rect.getLy()) * 0.25,
+                                 getPatternStampMargin(stroke, maxAspectRatio));
+  return rect.enlarge(margin);
 }
 
 //*************************************************************************************
@@ -1571,6 +1648,41 @@ void TVectorImagePatternStrokeStyle::loadLevel(const std::string &patternName) {
 
 //--------------------------------------------------------------------------------------------------
 
+namespace {
+
+TLevel::Iterator getPatternFrameIterator(const TLevelP &level,
+                                         const TStroke *stroke) {
+  const int frameCount = level->getFrameCount();
+  assert(frameCount > 0);
+
+  int offset = stroke->outlineOptions().m_patternFrameOffset % frameCount;
+  if (offset < 0) offset += frameCount;
+
+  TLevel::Iterator it = level->begin();
+  while (offset-- > 0) {
+    if (++it == level->end()) it = level->begin();
+  }
+  return it;
+}
+
+void advancePatternFrameIterator(TLevel::Iterator &it, const TLevelP &level,
+                                 int step) {
+  const int frameCount = level->getFrameCount();
+  assert(frameCount > 0);
+
+  if (step == 0) step = 1;
+  step %= frameCount;
+  if (step < 0) step += frameCount;
+
+  while (step-- > 0) {
+    if (++it == level->end()) it = level->begin();
+  }
+}
+
+}  // namespace
+
+//--------------------------------------------------------------------------------------------------
+
 void TVectorImagePatternStrokeStyle::computeTransformations(
     std::vector<TAffine> &transformations, const TStroke *stroke) const {
   const int frameCount = m_level->getFrameCount();
@@ -1578,13 +1690,14 @@ void TVectorImagePatternStrokeStyle::computeTransformations(
   transformations.clear();
   const double length = stroke->getLength();
   assert(m_level->begin() != m_level->end());
-  TLevel::Iterator lit = m_level->begin();
+  TLevel::Iterator lit = getPatternFrameIterator(m_level, stroke);
+  const int frameStep  = stroke->outlineOptions().m_patternFrameStep;
   double s             = 0;
 
   while (s < length) {
     TFrameId fid      = lit->first;
     TVectorImageP img = m_level->frame(fid);
-    if (++lit == m_level->end()) lit = m_level->begin();
+    advancePatternFrameIterator(lit, m_level, frameStep);
     assert(img);
     if (img->getType() != TImage::VECTOR) return;
     double t       = stroke->getParameterAtLength(s);
@@ -1647,7 +1760,7 @@ void TVectorImagePatternStrokeStyle::drawStroke(
 
     tglMultMatrix(rd.m_aff);
 
-    TLevel::Iterator lit = m_level->begin();
+    TLevel::Iterator lit = getPatternFrameIterator(m_level, stroke);
 
     TFrameId fid      = lit->first;
     TVectorImageP img = m_level->frame(fid);
@@ -1711,13 +1824,14 @@ void TVectorImagePatternStrokeStyle::drawStroke(
   } else {
     //--------------------------------------------
     assert(m_level->begin() != m_level->end());
-    TLevel::Iterator lit = m_level->begin();
+    TLevel::Iterator lit = getPatternFrameIterator(m_level, stroke);
+    const int frameStep  = stroke->outlineOptions().m_patternFrameStep;
     UINT i, size = transformations.size();
 
     for (i = 0; i < size; i++) {
       TFrameId fid      = lit->first;
       TVectorImageP img = m_level->frame(fid);
-      if (++lit == m_level->end()) lit = m_level->begin();
+      advancePatternFrameIterator(lit, m_level, frameStep);
       assert(img);
       if (!img) continue;
       if (img->getType() != TImage::VECTOR) return;
